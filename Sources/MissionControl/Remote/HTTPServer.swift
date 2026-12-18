@@ -14,6 +14,11 @@ final class HTTPServer {
     private var routes: [Route] = []
 
     private(set) var actualPort: UInt16 = 0
+
+    /// Upper bound on one request (headers + body). The listener accepts
+    /// connections before any auth check, so without a cap anyone who can
+    /// reach the port could make the app buffer an unbounded body.
+    static let maxRequestBytes = 1_048_576
     var onState: ((NWListener.State) -> Void)?
 
     func route(_ method: String, _ pattern: String, _ handler: @escaping Handler) {
@@ -59,6 +64,7 @@ final class HTTPServer {
             guard let self else { conn.cancel(); return }
             var buf = buffer
             if let data { buf.append(data) }
+            if buf.count > HTTPServer.maxRequestBytes { conn.cancel(); return }
 
             if let req = HTTPRequest.parse(from: buf) {
                 Task { [weak self] in

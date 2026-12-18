@@ -9,6 +9,11 @@ final class APIRoutes {
     private let store: ProjectStore
     private let settings: RemoteSettings
 
+    /// Signatures of state-changing requests already accepted, keyed to their
+    /// timestamp, so a captured request can't be replayed inside the ±300s
+    /// window (the transport is plain HTTP, so a LAN observer can see them).
+    private var seenSignatures: [String: Int] = [:]
+
     init(server: HTTPServer, store: ProjectStore, settings: RemoteSettings) {
         self.server = server
         self.store = store
@@ -85,13 +90,11 @@ final class APIRoutes {
     }
 
     private func allow(_ req: HTTPRequest) -> Bool {
-        // Prefer HMAC; accept Bearer as a compatibility fallback for the
-        // bootstrap window before mc-pocket v0.1 stabilises.
+        // HMAC only. The old `Bearer <secret>` fallback sent the shared secret
+        // in clear text over plain HTTP and compared it in non-constant time;
+        // mc-pocket always signs, so nothing needs it.
         if let auth = req.headers["authorization"], auth.hasPrefix("MC1-HMAC-SHA256") {
             return verifyHMAC(req, header: auth)
-        }
-        if let token = req.bearerToken {
-            return token == settings.secret
         }
         return false
     }
@@ -118,7 +121,17 @@ final class APIRoutes {
         guard sig.count == expected.count else { return false }
         var diff: UInt8 = 0
         for (a, b) in zip(sig.utf8, expected.utf8) { diff |= a ^ b }
-        return diff == 0
+        guard diff == 0 else { return false }
+
+        // Reject replays of state-changing requests (e.g. /send re-running a
+        // prompt). GETs are left alone: polling may legitimately repeat the
+        // same signed request within one second.
+        if req.method != "GET" {
+            seenSignatures = seenSignatures.filter { abs(now - $0.value) < 300 }
+            if seenSignatures[expected] != nil { return false }
+            seenSignatures[expected] = ts
+        }
+        return true
     }
 
     private static func parseAuthHeader(_ header: String) -> [String: String] {
